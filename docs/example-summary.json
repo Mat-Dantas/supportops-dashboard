@@ -1,0 +1,31 @@
+{
+  "total_tickets": 24,
+  "resolved_tickets": 18,
+  "open_tickets": 6,
+  "resolution_rate_percent": 75.0,
+  "sla_compliance_percent": 83.3,
+  "average_resolution_hours": 13.93,
+  "by_category": {
+    "Access": 7,
+    "Software": 7,
+    "Network": 5,
+    "Hardware": 5
+  },
+  "by_priority": {
+    "Medium": 10,
+    "High": 7,
+    "Low": 5,
+    "Critical": 2
+  },
+  "by_status": {
+    "Resolved": 13,
+    "Closed": 5,
+    "In Progress": 3,
+    "Open": 3
+  },
+  "sla_breaches": [
+    "INC-1006",
+    "INC-1010",
+    "INC-1014"
+  ]
+}
