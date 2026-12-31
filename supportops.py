@@ -33,6 +33,9 @@ REQUIRED_COLUMNS = {
 }
 
 
+RESOLVED_STATUSES = {"resolved", "closed", "done"}
+
+
 @dataclass(frozen=True)
 class Ticket:
     ticket_id: str
@@ -45,11 +48,13 @@ class Ticket:
 
     @property
     def is_resolved(self) -> bool:
-        return self.resolved_at is not None and self.status.lower() in {
-            "resolved",
-            "closed",
-            "done",
-        }
+        return self.resolved_at is not None and self.status.lower() in RESOLVED_STATUSES
+
+    def is_overdue(self, as_of: datetime) -> bool:
+        """True for an unfinished ticket already past its SLA target at ``as_of``."""
+        if self.resolved_at is not None or self.status.lower() in RESOLVED_STATUSES:
+            return False
+        return (as_of - self.created_at).total_seconds() / 3600 > self.sla_hours
 
     @property
     def resolution_hours(self) -> float | None:
@@ -85,27 +90,45 @@ def load_tickets(path: Path) -> list[Ticket]:
 
         tickets: list[Ticket] = []
         for row in reader:
-            resolved_raw = (row.get("resolved_at") or "").strip()
-            tickets.append(
-                Ticket(
-                    ticket_id=row["ticket_id"].strip(),
-                    created_at=parse_datetime(row["created_at"]),
-                    resolved_at=parse_datetime(resolved_raw) if resolved_raw else None,
-                    category=row["category"].strip(),
-                    priority=row["priority"].strip(),
-                    status=row["status"].strip(),
-                    sla_hours=float(row["sla_hours"]),
-                )
-            )
+            try:
+                tickets.append(parse_row(row))
+            except ValueError as error:
+                raise ValueError(f"Line {reader.line_num}: {error}") from error
     return tickets
 
 
-def percentage(part: int, total: int) -> float:
-    return round((part / total) * 100, 1) if total else 0.0
+def parse_row(row: dict[str, str | None]) -> Ticket:
+    values = {column: (row.get(column) or "").strip() for column in REQUIRED_COLUMNS}
+    created_at = parse_datetime(values["created_at"])
+    resolved_at = (
+        parse_datetime(values["resolved_at"]) if values["resolved_at"] else None
+    )
+    if resolved_at is not None and resolved_at < created_at:
+        raise ValueError("resolved_at is earlier than created_at")
+    try:
+        sla_hours = float(values["sla_hours"])
+    except ValueError:
+        raise ValueError(
+            f"sla_hours must be a number, got {values['sla_hours']!r}"
+        ) from None
+    return Ticket(
+        ticket_id=values["ticket_id"],
+        created_at=created_at,
+        resolved_at=resolved_at,
+        category=values["category"],
+        priority=values["priority"],
+        status=values["status"],
+        sla_hours=sla_hours,
+    )
 
 
-def summarize(tickets: Iterable[Ticket]) -> dict:
+def percentage(part: int, total: int) -> float | None:
+    return round((part / total) * 100, 1) if total else None
+
+
+def summarize(tickets: Iterable[Ticket], as_of: datetime | None = None) -> dict:
     tickets = list(tickets)
+    as_of = as_of or datetime.now()
     resolved = [ticket for ticket in tickets if ticket.is_resolved]
     open_tickets = [ticket for ticket in tickets if not ticket.is_resolved]
     sla_results = [ticket.met_sla for ticket in resolved if ticket.met_sla is not None]
@@ -130,6 +153,9 @@ def summarize(tickets: Iterable[Ticket]) -> dict:
         "sla_breaches": [
             ticket.ticket_id for ticket in resolved if ticket.met_sla is False
         ],
+        "open_sla_breaches": [
+            ticket.ticket_id for ticket in tickets if ticket.is_overdue(as_of)
+        ],
     }
 
 
@@ -150,9 +176,15 @@ def bar_rows(data: dict[str, int]) -> str:
     return "\n".join(rows)
 
 
+def percent_text(value: float | None) -> str:
+    return f"{value}%" if value is not None else "—"
+
+
 def render_html(summary: dict) -> str:
     breaches = summary["sla_breaches"]
     breach_text = ", ".join(breaches) if breaches else "None"
+    open_breaches = summary["open_sla_breaches"]
+    open_breach_text = ", ".join(open_breaches) if open_breaches else "None"
     average = summary["average_resolution_hours"]
     average_text = f"{average}h" if average is not None else "—"
 
@@ -187,15 +219,16 @@ def render_html(summary: dict) -> str:
     <div class="card"><div class="metric">{summary['total_tickets']}</div><div class="label">Total tickets</div></div>
     <div class="card"><div class="metric">{summary['resolved_tickets']}</div><div class="label">Resolved</div></div>
     <div class="card"><div class="metric">{summary['open_tickets']}</div><div class="label">Still open</div></div>
-    <div class="card"><div class="metric">{summary['sla_compliance_percent']}%</div><div class="label">SLA compliance</div></div>
+    <div class="card"><div class="metric">{percent_text(summary['sla_compliance_percent'])}</div><div class="label">SLA compliance</div></div>
     <div class="card"><div class="metric">{average_text}</div><div class="label">Avg. resolution time</div></div>
-    <div class="card"><div class="metric">{summary['resolution_rate_percent']}%</div><div class="label">Resolution rate</div></div>
+    <div class="card"><div class="metric">{percent_text(summary['resolution_rate_percent'])}</div><div class="label">Resolution rate</div></div>
   </div>
 
   <section><h2>Tickets by category</h2>{bar_rows(summary['by_category'])}</section>
   <section><h2>Tickets by priority</h2>{bar_rows(summary['by_priority'])}</section>
   <section><h2>Tickets by status</h2>{bar_rows(summary['by_status'])}</section>
-  <section><h2>SLA breaches</h2><p>{html.escape(breach_text)}</p></section>
+  <section><h2>SLA breaches (resolved)</h2><p>{html.escape(breach_text)}</p></section>
+  <section><h2>Open tickets past SLA</h2><p>{html.escape(open_breach_text)}</p></section>
 
   <footer>Generated by SupportOps Dashboard. Sample data is synthetic and for demonstration only.</footer>
 </main>
@@ -209,10 +242,18 @@ def main() -> None:
     parser.add_argument("input", type=Path, help="CSV file with support tickets")
     parser.add_argument("--html", type=Path, default=Path("report.html"), help="Output HTML report")
     parser.add_argument("--json", type=Path, default=Path("summary.json"), help="Output JSON summary")
+    parser.add_argument(
+        "--as-of",
+        type=parse_datetime,
+        help="Reference time for open tickets, e.g. '2026-01-20 18:00' (default: now)",
+    )
     args = parser.parse_args()
 
-    tickets = load_tickets(args.input)
-    summary = summarize(tickets)
+    try:
+        tickets = load_tickets(args.input)
+    except ValueError as error:
+        parser.error(str(error))
+    summary = summarize(tickets, args.as_of)
 
     args.html.write_text(render_html(summary), encoding="utf-8")
     args.json.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")

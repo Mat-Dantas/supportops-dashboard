@@ -37,10 +37,12 @@ SupportOps Dashboard answers those questions with no external dependencies.
 ```bash
 git clone https://github.com/Mat-Dantas/supportops-dashboard.git
 cd supportops-dashboard
-python3 supportops.py data/sample_tickets.csv --html report.html --json summary.json
+python3 supportops.py data/sample_tickets.csv --html report.html --json summary.json --as-of "2026-01-20 18:00"
 ```
 
 Open `report.html` in your browser.
+
+`--as-of` sets the reference time used to flag open tickets past their SLA. Without it, the current time is used. SLA hours are counted as calendar hours, including nights and weekends. SLA compliance considers resolved tickets only; overdue open tickets are listed separately.
 
 ## Input format
 
